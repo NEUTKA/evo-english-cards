@@ -27,6 +27,7 @@ mode: 'learn'
 let tcRealtimeChannel = null;
 let tcRealtimeTimer = null;
 let tcRealtimeBusy = false;
+const tcPendingChanges = new Set();
 
 function trackEvent(eventName, params = {}) {
   try {
@@ -38,6 +39,7 @@ function trackEvent(eventName, params = {}) {
 }
 
 function clearTeacherCardsRealtime() {
+  tcPendingChanges.clear();
   if (tcRealtimeTimer) {
     window.clearTimeout(tcRealtimeTimer);
     tcRealtimeTimer = null;
@@ -60,28 +62,38 @@ function teacherHasModule(moduleId) {
   return !!moduleId && state.modules.some((m) => m.id === moduleId);
 }
 
-function teacherHasAssignment(assignmentId) {
-  if (!assignmentId) return false;
-  for (const rows of state.assignmentsByModule.values()) {
-    if ((rows || []).some((row) => row.id === assignmentId)) return true;
-  }
-  return false;
+function activeModuleHasAssignment(assignmentId) {
+  return !!assignmentId && state.assignmentsByModule.get(state.activeModuleId)?.some((a) => a.id === assignmentId);
 }
 
 function scheduleTeacherCardsRealtimeRefresh(reason) {
+  if (reason) tcPendingChanges.add(reason);
+  if (tcRealtimeBusy) return;
   if (tcRealtimeTimer) window.clearTimeout(tcRealtimeTimer);
 
   tcRealtimeTimer = window.setTimeout(async () => {
-    if (tcRealtimeBusy) return;
+    tcRealtimeTimer = null;
     tcRealtimeBusy = true;
+    const assignmentsOnly = [...tcPendingChanges].every((table) =>
+      table === 'classroom_vocab_assignments' || table === 'classroom_vocab_card_progress');
+    tcPendingChanges.clear();
 
     try {
+      if (assignmentsOnly) {
+        // Keep the editor, current card and authentication state intact.
+        const moduleId = state.activeModuleId;
+        if (!moduleId) return;
+        await fetchAssignmentsForModule(moduleId);
+        if (state.activeModuleId === moduleId) refreshAssignmentPanel();
+        return;
+      }
       await reloadAll();
       renderApp();
     } catch (err) {
       console.error('[teacher-cards] realtime refresh error:', reason, err);
     } finally {
       tcRealtimeBusy = false;
+      if (tcPendingChanges.size) scheduleTeacherCardsRealtimeRefresh();
     }
   }, 220);
 }
@@ -116,7 +128,10 @@ function initTeacherCardsRealtime() {
         table: 'classroom_vocab_assignments',
         filter: `teacher_id=eq.${state.userId}`
       },
-      () => {
+      (payload) => {
+        const row = payload?.new;
+        if (payload?.eventType === 'UPDATE' && row?.module_id && row.module_id !== state.activeModuleId &&
+            !activeModuleHasAssignment(row.id)) return;
         scheduleTeacherCardsRealtimeRefresh('classroom_vocab_assignments');
       }
     )
@@ -145,7 +160,7 @@ function initTeacherCardsRealtime() {
       },
       (payload) => {
         const row = getRealtimeRow(payload);
-        if (row?.assignment_id && teacherHasAssignment(row.assignment_id)) {
+        if (activeModuleHasAssignment(row?.assignment_id)) {
           scheduleTeacherCardsRealtimeRefresh('classroom_vocab_card_progress');
         }
       }
@@ -1240,7 +1255,7 @@ tbody.addEventListener('click', async function (event) {
           : `<div class="tc-empty">Select or create a module first.</div>`;
 
           return `
-          <section class="tc-section">
+          <section class="tc-section" id="tc-assignments">
             <div class="tc-section-head">
               <div class="tc-section-kicker">Assigned modules</div>
               <h3 class="tc-section-title">Sent to students</h3>
@@ -1249,6 +1264,19 @@ tbody.addEventListener('click', async function (event) {
             <div class="tc-assignment-list">${listHtml}</div>
           </section>
           `;
+          }
+
+          function bindAssignmentButtons(root) {
+            root.querySelectorAll('[data-action="remove-assignment"]').forEach((btn) => {
+              btn.onclick = () => handleDeleteAssignment(btn);
+            });
+          }
+
+          function refreshAssignmentPanel() {
+            const panel = rootEl()?.querySelector('#tc-assignments');
+            if (!panel) return;
+            panel.outerHTML = renderAssignmentsPanel();
+            bindAssignmentButtons(rootEl());
           }
 
           function renderApp() { 
@@ -1360,9 +1388,7 @@ tbody.addEventListener('click', async function (event) {
           const sendBtn = root.querySelector('#tc-send-module');
           if (sendBtn) sendBtn.onclick = () => handleAssignModule(sendBtn);
 
-          root.querySelectorAll('[data-action="remove-assignment"]').forEach((btn) => {
-          btn.onclick = () => handleDeleteAssignment(btn);
-          });
+          bindAssignmentButtons(root);
 
           const learnBtn = root.querySelector('#tc-mode-learn');
           const manageBtn = root.querySelector('#tc-mode-manage');

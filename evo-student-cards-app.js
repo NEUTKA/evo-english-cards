@@ -31,6 +31,8 @@
   let scRealtimeChannel = null;
 let scRealtimeTimer = null;
 let scRealtimeBusy = false;
+// An auto-selected assignment is only a preview until the learner interacts.
+let openedAssignmentId = null;
 
 function trackEvent(eventName, params = {}) {
   try {
@@ -144,7 +146,9 @@ function initStudentCardsRealtime() {
         table: 'classroom_vocab_assignments',
         filter: `student_id=eq.${state.userId}`
       },
-      () => {
+      (payload) => {
+        // An open updates timestamps, not the deck. Don't reload for its echo.
+        if (payload?.eventType === 'UPDATE' && applyOpenMetadata(payload.new)) return;
         scheduleStudentCardsRealtimeRefresh('classroom_vocab_assignments');
       }
     )
@@ -895,11 +899,47 @@ if (!['student', 'self_study'].includes(studentProfile.role)) {
     } else if (!state.assignments.some((a) => a.id === state.activeAssignmentId)) {
       state.activeAssignmentId = state.assignments[0]?.id || null;
     }
+    if (openedAssignmentId !== state.activeAssignmentId) openedAssignmentId = null;
   }
 
-  async function touchActiveAssignment() {
+  function applyOpenMetadata(row) {
+    const assignment = state.assignments.find((a) => a.id === row?.id);
+    const sameTime = (a, b) => a === b || Date.parse(a) === Date.parse(b);
+    if (!assignment || !row.last_opened_at ||
+        row.module_id !== assignment.module_id || row.teacher_id !== assignment.teacher_id ||
+        row.student_id !== state.userId || !sameTime(row.assigned_at, assignment.assigned_at) ||
+        !sameTime(row.completed_at, assignment.completed_at) ||
+        Number(row.progress_percent) !== Number(assignment.progress_percent) ||
+        (row.status !== assignment.status &&
+          !(assignment.status === 'not_started' && row.status === 'in_progress'))) return false;
+
+    if (Date.parse(row.last_opened_at) < Date.parse(assignment.last_opened_at)) return true;
+    assignment.last_opened_at = row.last_opened_at;
+    assignment.started_at = row.started_at;
+    assignment.status = row.status;
+    const root = rootEl();
+    const item = Array.from(root?.querySelectorAll('[data-assignment-id]') || [])
+      .find((el) => el.getAttribute('data-assignment-id') === assignment.id);
+    const badge = item?.querySelector('.sc-badge');
+    if (badge) {
+      badge.className = 'sc-badge ' + assignment.status;
+      badge.textContent = statusLabel(assignment.status);
+    }
+    if (assignment.id === state.activeAssignmentId) {
+      const status = root?.querySelector('#sc-status');
+      const started = root?.querySelector('#sc-started');
+      const opened = root?.querySelector('#sc-opened');
+      if (status) status.textContent = 'Status: ' + statusLabel(assignment.status);
+      if (started) started.textContent = 'Started: ' + formatDateTime(assignment.started_at);
+      if (opened) opened.textContent = 'Last opened: ' + formatDateTime(assignment.last_opened_at);
+    }
+    return true;
+  }
+
+  async function recordAssignmentOpen() {
     const assignment = getActiveAssignment();
-    if (!assignment) return;
+    if (!assignment || openedAssignmentId === assignment.id) return;
+    openedAssignmentId = assignment.id;
 
     try {
       const { data, error } = await window.supabase.rpc('classroom_vocab_touch_assignment', {
@@ -907,15 +947,9 @@ if (!['student', 'self_study'].includes(studentProfile.role)) {
       });
       if (error) throw error;
 
-      if (data) {
-        assignment.status = data.status || assignment.status;
-        assignment.progress_percent = data.progress_percent ?? assignment.progress_percent;
-        assignment.assigned_at = data.assigned_at || assignment.assigned_at;
-        assignment.started_at = data.started_at || assignment.started_at;
-        assignment.completed_at = data.completed_at || assignment.completed_at;
-        assignment.last_opened_at = data.last_opened_at || assignment.last_opened_at;
-      }
+      if (data) applyOpenMetadata(data);
     } catch (err) {
+      if (openedAssignmentId === assignment.id) openedAssignmentId = null;
       console.warn('[student-cards] touch assignment:', err?.message || err);
     }
   }
@@ -930,8 +964,7 @@ async function fetchCardsAndProgress() {
     return;
   }
 
-  await touchActiveAssignment();
-
+  // This read path is shared by startup and Realtime. Never write from here.
   const { data: cardsRows, error: cardsErr } = await window.supabase
     .from('classroom_vocab_cards')
     .select('id, module_id, word, translation, example, note, sort_order, created_at, updated_at')
@@ -947,6 +980,7 @@ async function fetchCardsAndProgress() {
     .eq('student_id', state.userId);
   if (progressErr) throw progressErr;
 
+  if (assignment.id !== state.activeAssignmentId) return;
   state.cards = cardsRows || [];
   state.progressByCardId = new Map((progressRows || []).map((p) => [p.card_id, p]));
 
@@ -1181,7 +1215,11 @@ function renderLearn() {
   clearStudentCardsKeydown();
 
   const keyHandler = (e) => {
-    if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+    if (e.target?.isContentEditable || e.target?.closest?.('input, textarea, select, button, a')) return;
+    if (!rootEl()?.getClientRects().length || document.hidden) return;
+    if (e.code === 'Space' || e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      void recordAssignmentOpen();
+    }
 
     if (e.code === 'Space') {
       e.preventDefault();
@@ -1411,11 +1449,11 @@ function renderLearn() {
 
             ${activeAssignment ? `
               <div class="sc-meta" style="margin-top:14px;">
-                <div class="sc-pill">Status: ${escapeHtml(statusLabel(activeAssignment.status))}</div>
+                <div class="sc-pill" id="sc-status">Status: ${escapeHtml(statusLabel(activeAssignment.status))}</div>
                 <div class="sc-pill">Progress: ${escapeHtml(String(Number(activeAssignment.progress_percent || 0).toFixed(0)))}%</div>
                 <div class="sc-pill">Assigned: ${escapeHtml(formatDateTime(activeAssignment.assigned_at))}</div>
-                <div class="sc-pill">Started: ${escapeHtml(formatDateTime(activeAssignment.started_at))}</div>
-                <div class="sc-pill">Last opened: ${escapeHtml(formatDateTime(activeAssignment.last_opened_at))}</div>
+                <div class="sc-pill" id="sc-started">Started: ${escapeHtml(formatDateTime(activeAssignment.started_at))}</div>
+                <div class="sc-pill" id="sc-opened">Last opened: ${escapeHtml(formatDateTime(activeAssignment.last_opened_at))}</div>
                 <div class="sc-pill">Completed: ${escapeHtml(formatDateTime(activeAssignment.completed_at))}</div>
               </div>
             ` : ''}
@@ -1446,11 +1484,18 @@ function renderLearn() {
     root.querySelectorAll('[data-assignment-id]').forEach((el) => {
       el.onclick = async () => {
         const assignmentId = el.getAttribute('data-assignment-id');
-        if (!assignmentId || assignmentId === state.activeAssignmentId) return;
+        if (!assignmentId) return;
+        if (assignmentId === state.activeAssignmentId) {
+          void recordAssignmentOpen();
+          return;
+        }
         state.activeAssignmentId = assignmentId;
+        openedAssignmentId = null;
         state.term = '';
         state.filterStarred = false;
         await fetchCardsAndProgress();
+        if (assignmentId !== state.activeAssignmentId) return;
+        void recordAssignmentOpen();
         trackEvent('open_card_module', {
           assignment_id: assignmentId,
           module_id: getActiveAssignment()?.module_id || ''
@@ -1511,6 +1556,10 @@ async function startApp() {
   try {
     await reloadAll();
     renderApp();
+    // Bind once to the stable root, including the initially selected module.
+    rootEl()?.addEventListener('click', (event) => {
+      if (event.target.closest('#sc-content, .sc-toolbar button')) void recordAssignmentOpen();
+    }, true);
     initStudentCardsRealtime();
   } catch (err) {
     console.error('[student-cards] load error:', err);
